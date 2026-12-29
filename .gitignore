@@ -1,0 +1,9 @@
+.env*
+!.env.example
+.dev.vars*
+.next/
+out/
+node_modules/
+*.log
+.browser-test/
+coverage/

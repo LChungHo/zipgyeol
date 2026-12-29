@@ -1,0 +1,196 @@
+import { spawn } from 'node:child_process';
+import { access, mkdir, writeFile, readdir, readFile } from 'node:fs/promises';
+import assert from 'node:assert/strict';
+import path from 'node:path';
+
+const root = path.resolve('.browser-test');
+const baseUrl = process.env.BASE_URL || 'http://127.0.0.1:3000';
+const debugPort = Number(process.env.CHROME_DEBUG_PORT || 9237);
+const downloads = path.join(root, `downloads-${Date.now()}`);
+await mkdir(downloads, { recursive: true });
+let chrome;
+for (const candidate of [process.env.CHROME_PATH, 'C:/Program Files/Google/Chrome/Application/chrome.exe', 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe', '/usr/bin/google-chrome', '/usr/bin/chromium']) {
+  if (!candidate) continue;
+  try { await access(candidate); chrome = candidate; break; } catch {}
+}
+assert.ok(chrome, 'Chrome/Edge 경로를 CHROME_PATH로 지정해 주세요.');
+const browser = spawn(chrome, ['--headless=new', '--disable-gpu', '--no-first-run', '--no-default-browser-check', `--remote-debugging-port=${debugPort}`, `--user-data-dir=${path.join(root, 'chrome-next-profile')}`, 'about:blank'], { windowsHide: true, stdio: 'ignore' });
+const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
+let socket;
+try {
+  let pages;
+  for (let i = 0; i < 80; i++) {
+    try { pages = await (await fetch(`http://127.0.0.1:${debugPort}/json`)).json(); if (pages.length) break; } catch {}
+    await pause(150);
+  }
+  assert.ok(pages?.length, 'Chrome debugging endpoint');
+  socket = new WebSocket(pages[0].webSocketDebuggerUrl);
+  await new Promise((resolve, reject) => { socket.onopen = resolve; socket.onerror = reject; });
+  let sequence = 0;
+  const pending = new Map(), errors = [];
+  let fixture = null, expectedNetworkErrors = false;
+  socket.onmessage = event => {
+    const message = JSON.parse(event.data);
+    if (message.id) { const item = pending.get(message.id); pending.delete(message.id); message.error ? item.reject(new Error(JSON.stringify(message.error))) : item.resolve(message.result); }
+    else if (message.method === 'Runtime.exceptionThrown') errors.push(message.params.exceptionDetails);
+    else if (message.method === 'Log.entryAdded' && message.params.entry.level === 'error' && !(expectedNetworkErrors && message.params.entry.source === 'network')) errors.push(message.params.entry);
+    else if (message.method === 'Runtime.consoleAPICalled' && message.params.type === 'error') errors.push(message.params.args.map(arg => arg.description || arg.value));
+    else if (message.method === 'Fetch.requestPaused') {
+      const params = fixture ? { requestId: message.params.requestId, responseCode: fixture.status, responseHeaders: [{ name: 'Content-Type', value: 'application/json' }], body: Buffer.from(JSON.stringify(fixture.body)).toString('base64') } : { requestId: message.params.requestId };
+      rpc(fixture ? 'Fetch.fulfillRequest' : 'Fetch.continueRequest', params).catch(error => errors.push(error.message));
+    }
+  };
+  const rpc = (method, params = {}) => new Promise((resolve, reject) => { const id = ++sequence; pending.set(id, { resolve, reject }); socket.send(JSON.stringify({ id, method, params })); });
+  const evaluate = async expression => {
+    const result = await rpc('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true });
+    if (result.exceptionDetails) throw new Error(JSON.stringify(result.exceptionDetails));
+    return result.result.value;
+  };
+  const until = async expression => { for (let i = 0; i < 100; i++) { if (await evaluate(expression)) return; await pause(100); } throw new Error(`Timed out: ${expression}`); };
+  const click = async selector => { await evaluate(`document.querySelector(${JSON.stringify(selector)}).click()`); await pause(75); };
+  const change = async (selector, value, event = 'change') => {
+    await evaluate(`(() => { const input = document.querySelector(${JSON.stringify(selector)}); const prototype = input.tagName === 'SELECT' ? HTMLSelectElement.prototype : HTMLInputElement.prototype; Object.getOwnPropertyDescriptor(prototype, 'value').set.call(input, ${JSON.stringify(value)}); input.dispatchEvent(new Event(${JSON.stringify(event)}, {bubbles:true})); })()`);
+    await pause(100);
+  };
+  const screenshot = async filename => { const image = await rpc('Page.captureScreenshot', { format: 'png', captureBeyondViewport: true }); await writeFile(path.join(root, filename), Buffer.from(image.data, 'base64')); };
+  await rpc('Page.enable'); await rpc('Runtime.enable'); await rpc('Log.enable');
+  await rpc('Emulation.setDeviceMetricsOverride', { width: 1440, height: 1200, deviceScaleFactor: 1, mobile: false });
+  await rpc('Page.navigate', { url: baseUrl });
+  await until(`document.querySelectorAll('#trade-rows tr').length === 8`);
+  await evaluate(`localStorage.removeItem('zipgyeol-favorites')`);
+  await rpc('Page.reload');
+  await until(`document.querySelectorAll('#trade-rows tr').length === 8 && document.querySelector('#favorite-count').textContent === '0'`);
+  assert.equal(await evaluate(`document.querySelector('#error-banner').hidden`), true);
+  assert.match(await evaluate(`document.querySelector('#data-notice').textContent`), /가상 예시/);
+  assert.ok(await evaluate(`document.querySelectorAll('#dong option').length > 10`));
+  const selectedDong = await evaluate(`document.querySelector('#dong option:nth-child(2)').value`);
+  const allCount = await evaluate(`document.querySelector('#result-count').textContent`);
+  const callsBeforeDong = await evaluate(`performance.getEntriesByType('resource').filter(entry => entry.name.includes('/api/trades?')).length`);
+  await change('#dong', selectedDong);
+  assert.ok(await evaluate(`document.querySelectorAll('#trade-rows tr').length > 0 && Array.from(document.querySelectorAll('.apt-address')).every(el => el.textContent.includes(${JSON.stringify(selectedDong)}))`));
+  assert.notEqual(await evaluate(`document.querySelector('#result-count').textContent`), allCount);
+  assert.equal(await evaluate(`performance.getEntriesByType('resource').filter(entry => entry.name.includes('/api/trades?')).length`), callsBeforeDong);
+  await click('#reset-filters');
+  assert.equal(await evaluate(`document.querySelector('#dong').value`), '');
+  assert.equal(await evaluate(`document.querySelector('#result-count').textContent`), allCount);
+  await screenshot('desktop.png');
+  const firstName = await evaluate(`document.querySelector('.apt-name').textContent`);
+  const firstDate = await evaluate(`document.querySelector('#trade-rows tr td:nth-child(3)').textContent`);
+  await click('#pagination button[aria-label="다음 페이지"]');
+  assert.notEqual(await evaluate(`document.querySelector('#trade-rows tr td:nth-child(3)').textContent`), firstDate);
+  await change('#query', '찾을수없는단지', 'input');
+  assert.equal(await evaluate(`document.querySelector('#empty-state').hidden`), false);
+  assert.equal(await evaluate(`document.querySelectorAll('#trade-rows tr').length`), 0);
+  await change('#query', firstName, 'input');
+  assert.ok(await evaluate(`Array.from(document.querySelectorAll('.apt-name')).every(e => e.textContent === ${JSON.stringify(firstName)})`));
+  await click('#reset-filters');
+  await click('.favorite-button');
+  assert.ok(await evaluate(`JSON.parse(localStorage.getItem('zipgyeol-favorites')).length > 0`));
+  await click('#nav-favorites');
+  assert.equal(await evaluate(`new Set(Array.from(document.querySelectorAll('.apt-name')).map(e=>e.textContent)).size`), 1);
+  await click('#nav-explore');
+  await change('#area', 'small');
+  assert.ok(await evaluate(`Array.from(document.querySelectorAll('#trade-rows tr td:nth-child(4)')).every(e => parseFloat(e.textContent) <= 60)`));
+  await click('#reset-filters');
+  const selectedId = await evaluate(`document.querySelector('[data-detail]').dataset.detail`);
+  const selectedName = await evaluate(`document.querySelector('.apt-name').textContent`);
+  await click('#trade-rows tr td:nth-child(3)');
+  await until(`location.pathname.startsWith('/trades/') && document.querySelectorAll('#xml-fields .xml-field').length > 0`);
+  assert.equal(await evaluate(`decodeURIComponent(location.pathname.split('/').at(-1))`), selectedId);
+  assert.equal(await evaluate(`document.querySelector('#detail-trade-name').textContent`), selectedName);
+  assert.equal(await evaluate(`document.querySelector('[data-xml-key="dealAmount"] .xml-field-label').textContent`), '거래금액(만원)');
+  assert.equal(await evaluate(`document.querySelector('[data-xml-key="dealAmount"] .xml-field-key').textContent`), 'dealAmount');
+  assert.equal(await evaluate(`document.querySelector('[data-xml-key="umdNm"] .xml-field-label').textContent`), '법정동');
+  assert.equal(await evaluate(`document.querySelector('[data-xml-key="aptSeq"] .xml-field-label').textContent`), '단지 일련번호');
+  const detailKeys = await evaluate(`Array.from(document.querySelectorAll('[data-xml-key]')).map(el => el.dataset.xmlKey)`);
+  for (const key of ['aptNm', 'aptSeq', 'sggCd', 'umdNm', 'jibun', 'dealAmount', 'excluUseAr', 'floor', 'buildYear', 'dealYear', 'dealMonth', 'dealDay', 'dealingGbn', 'cdealType', 'cdealDay']) assert.ok(detailKeys.includes(key), key);
+  assert.ok(await evaluate(`document.querySelector('[data-xml-key="cdealDay"] .xml-empty').textContent.includes('빈 값')`));
+  await rpc('Page.reload');
+  await until(`document.querySelectorAll('#xml-fields .xml-field').length > 0`);
+  assert.equal(await evaluate(`decodeURIComponent(location.pathname.split('/').at(-1))`), selectedId);
+  await screenshot('detail.png');
+  await rpc('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
+  assert.ok(await evaluate(`document.documentElement.scrollWidth <= 390`), 'detail mobile overflow');
+  await screenshot('detail-mobile.png');
+  await rpc('Emulation.setDeviceMetricsOverride', { width: 1440, height: 1200, deviceScaleFactor: 1, mobile: false });
+  await click('#back-to-list');
+  await until(`document.querySelectorAll('#trade-rows tr').length === 8`);
+  await click('[data-detail]');
+  await until(`document.querySelector('#xml-fields') !== null`);
+  await click('#back-to-list');
+  await until(`document.querySelectorAll('#trade-rows tr').length === 8`);
+  await rpc('Page.setDownloadBehavior', { behavior: 'allow', downloadPath: downloads });
+  await click('#export-csv');
+  let downloaded;
+  for (let i = 0; i < 50; i++) { downloaded = (await readdir(downloads)).find(name => name.endsWith('.csv')); if (downloaded) break; await pause(100); }
+  assert.ok(downloaded, 'CSV download');
+  const csv = await readFile(path.join(downloads, downloaded), 'utf8');
+  assert.ok(csv.startsWith('\uFEFF'));
+  assert.ok(csv.includes('가상 예시'));
+  await rpc('Page.reload');
+  await until(`document.querySelectorAll('#trade-rows tr').length === 8`);
+  assert.ok(await evaluate(`Number(document.querySelector('#favorite-count').textContent) > 0`));
+  await change('#city', '11440');
+  await until(`document.querySelector('#region-title').textContent.includes('마포') && document.querySelectorAll('#trade-rows tr').length > 0`);
+  assert.ok(await evaluate(`document.querySelector('.apt-address').textContent.includes('마포')`));
+  await change('#months', '3');
+  await until(`document.querySelectorAll('#chart circle').length === 3`);
+  await click('#connection-help');
+  await change('#custom-region', '11110', 'input');
+  await evaluate(`document.querySelector('#custom-region-form').requestSubmit()`);
+  await until(`document.querySelector('#region-title').textContent.includes('종로') && document.querySelectorAll('#trade-rows tr').length > 0`);
+  assert.ok(await evaluate(`document.querySelectorAll('#province option').length >= 15`));
+  await change('#province', '26');
+  await change('#city', '26350');
+  await until(`document.querySelector('.apt-address')?.textContent.includes('부산광역시 해운대구')`);
+  await change('#province', '41');
+  assert.ok(await evaluate(`Array.from(document.querySelectorAll('#city option')).some(option => option.textContent === '수원시')`));
+  await change('#city', '41110');
+  await until(`document.querySelector('#region-title').textContent.includes('수원시 장안구') && document.querySelectorAll('#trade-rows tr').length > 0`);
+  assert.equal(await evaluate(`document.querySelectorAll('#region option').length`), 4);
+  await change('#dong', '파장동');
+  await change('#region', '41117');
+  await until(`document.querySelector('.apt-address')?.textContent.includes('수원시 영통구')`);
+  assert.equal(await evaluate(`document.querySelector('#dong').value`), '');
+  await change('#province', '36');
+  await until(`document.querySelector('.apt-address')?.textContent.includes('세종특별자치시')`);
+  assert.ok(await evaluate(`Array.from(document.querySelectorAll('#dong option')).some(option => option.textContent === '조치원읍')`));
+  assert.equal(await evaluate(`document.querySelector('#region').disabled`), true);
+  await change('#province', '50');
+  await change('#city', '50110');
+  await until(`document.querySelector('.apt-address')?.textContent.includes('제주특별자치도 제주시')`);
+  await change('#province', '11');
+  await change('#city', '11200');
+  await change('#months', '6');
+  await until(`document.querySelector('#region-title').textContent.includes('성동') && document.querySelectorAll('#chart circle').length === 6`);
+  await rpc('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
+  await pause(300);
+  assert.ok(await evaluate(`document.documentElement.scrollWidth <= 390 && innerWidth <= 390`), 'mobile page should not overflow horizontally');
+  await screenshot('mobile.png');
+  await click('#connection-help');
+  assert.ok(await evaluate(`document.querySelector('#help-dialog').getBoundingClientRect().width <= innerWidth`));
+  await click('#help-dialog .close-dialog');
+  assert.equal(errors.length, 0, JSON.stringify(errors));
+  expectedNetworkErrors = true;
+  fixture = { status: 200, body: { mode: 'demo', status: 'empty', months: [], trades: [] } };
+  await rpc('Fetch.enable', { patterns: [{ urlPattern: '*/api/trades?*', requestStage: 'Request' }] });
+  await evaluate(`document.querySelector('#search-form').requestSubmit()`);
+  await until(`!document.querySelector('#empty-state').hidden && document.querySelector('#error-banner').hidden && document.querySelector('#loading-state').hidden`);
+  for (const [code, status, title] of [['UPSTREAM_AUTH_FAILED', 503, '인증 오류'], ['UPSTREAM_PARAMETER_ERROR', 400, '파라미터 오류'], ['UPSTREAM_EMPTY_RESPONSE', 502, '빈 응답']]) {
+    fixture = { status, body: { code, error: '테스트 안내' } };
+    await evaluate(`document.querySelector('#search-form').requestSubmit()`);
+    await until(`document.querySelector('#error-banner').dataset.errorCode === ${JSON.stringify(code)} && !document.querySelector('#error-banner').hidden`);
+    assert.ok(await evaluate(`document.querySelector('#error-banner').textContent.includes(${JSON.stringify(title)})`));
+    assert.equal(await evaluate(`document.querySelector('#empty-state').hidden`), true);
+  }
+  await rpc('Fetch.disable'); fixture = null;
+  await pause(150); expectedNetworkErrors = false;
+  await rpc('Page.reload');
+  await until(`document.querySelectorAll('#trade-rows tr').length === 8`);
+  assert.equal(errors.length, 0, JSON.stringify(errors));
+  const invalid = await fetch(`${baseUrl}/api/trades?region=bad&end=2026-11&months=6`);
+  assert.equal(invalid.status, 400);
+  const secret = await fetch(`${baseUrl}/.env`);
+  assert.equal(secret.status, 404);
+  console.log(JSON.stringify({ result: 'PASS', checks: ['render', 'pagination', 'search', 'empty state', 'favorites persistence', 'area filter', 'transaction detail navigation, full XML fields, refresh and mobile', 'CSV download', 'nationwide province/city/ward/dong selection', 'dong filter without new API requests', 'city and ward reset', 'period', 'custom region', 'mobile overflow', 'dialogs', 'authentication/parameter/empty response distinction', 'no browser errors', 'API validation', 'private files blocked'], screenshots: ['desktop.png', 'mobile.png', 'detail.png', 'detail-mobile.png'] }, null, 2));
+} finally { if (socket) socket.close(); browser.kill(); }

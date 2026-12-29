@@ -1,0 +1,25 @@
+{
+  "name": "zipgyeol",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "집결 — 아파트 실거래가 탐색 앱",
+  "scripts": {
+    "dev": "next dev --hostname 127.0.0.1",
+    "build": "next build",
+    "start": "next start --hostname 127.0.0.1",
+    "test": "node --conditions=react-server --test tests/*.test.mjs",
+    "test:browser": "node tests/browser-smoke.mjs",
+    "test:production": "node tests/production-smoke.mjs"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "dependencies": {
+    "fast-xml-parser": "5.12.2",
+    "next": "16.5.3",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "server-only": "0.0.1"
+  }
+}
